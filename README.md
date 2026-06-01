@@ -1,36 +1,47 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# PocketBase Bulk Import Studio
 
-## Getting Started
+Browser-based Next.js app for importing CSV or JSON data into existing PocketBase collections.
 
-First, run the development server:
+## What it does
+
+- connects to a PocketBase instance with a superuser login or existing auth token
+- fetches collections and field schemas from PocketBase
+- parses CSV or JSON in the browser for preview before import
+- auto-maps matching column names to PocketBase fields
+- runs dry previews or real imports in batches through Next.js API routes
+- shows row-level import failures so you can retry only the bad rows
+
+## Getting started
 
 ```bash
+npm install
 npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+Open `http://localhost:3000`.
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+## Import flow
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+1. Enter your PocketBase URL.
+2. Authenticate with either a superuser email/password or a valid token.
+3. Pick the target collection.
+4. Upload a `.csv` or `.json` file.
+5. Review or adjust the field mapping.
+6. Run a dry preview first, then switch it off to perform the actual import.
 
-## Learn More
+## Notes
 
-To learn more about Next.js, take a look at the following resources:
+- CSV headers are used as source column names.
+- JSON can be an array of objects or newline-delimited JSON.
+- Multi-select `select` and `relation` fields accept values split by `|` or `,`.
+- Empty string values are sent as `null` for most field types.
+- File uploads are not implemented yet; this version is focused on text, number, bool, select, relation, and JSON-like fields.
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+## PocketBase auth
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+The app tries these auth endpoints in order for compatibility:
 
-## Deploy on Vercel
+1. `/api/collections/_superusers/auth-with-password`
+2. `/api/admins/auth-with-password`
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
-
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+Use a local deployment or trusted environment when entering credentials.
