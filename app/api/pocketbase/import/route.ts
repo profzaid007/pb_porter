@@ -7,6 +7,14 @@ type ImportRow = {
   values: Record<string, unknown>;
 };
 
+type RelationMapping = {
+  fieldId: string;
+  fieldName: string;
+  relatedCollectionId: string;
+  relatedCollectionName: string;
+  selectedRecordId: string;
+};
+
 function isTruthy(input: string) {
   return ["true", "1", "yes", "y", "on"].includes(input.toLowerCase());
 }
@@ -91,11 +99,22 @@ export async function POST(request: Request) {
       collection?: string;
       dryRun?: boolean;
       rows?: ImportRow[];
+      relationMappings?: RelationMapping[];
     };
 
     if (!body.baseUrl || !body.token || !body.collection) {
       return NextResponse.json(
         { error: "PocketBase URL, token, and collection are required." },
+        { status: 400 },
+      );
+    }
+
+    const missingRelations = (body.relationMappings ?? []).filter((r) => !r.selectedRecordId);
+    if (missingRelations.length) {
+      return NextResponse.json(
+        {
+          error: `Relation fields require a record selection: ${missingRelations.map((r) => r.fieldName).join(", ")}.`,
+        },
         { status: 400 },
       );
     }
@@ -134,13 +153,23 @@ export async function POST(request: Request) {
 
     for (const row of normalizedRows) {
       try {
+        const presetRelations = (body.relationMappings ?? []).reduce<Record<string, unknown>>(
+          (acc, mapping) => {
+            if (mapping.selectedRecordId) {
+              acc[mapping.fieldName] = mapping.selectedRecordId;
+            }
+            return acc;
+          },
+          {},
+        );
+
         await createRecord(
           {
             baseUrl: body.baseUrl,
             token: body.token,
           },
           selectedCollection.name,
-          row.record,
+          { ...presetRelations, ...row.record },
         );
         successCount += 1;
       } catch (error) {

@@ -52,6 +52,20 @@ type ImportResponse = {
   error?: string;
 };
 
+type RelationMapping = {
+  fieldId: string;
+  fieldName: string;
+  relatedCollectionId: string;
+  relatedCollectionName: string;
+  selectedRecordId: string | null;
+  selectedRecordLabel: string | null;
+};
+
+type RecordOption = {
+  id: string;
+  displayText: string;
+};
+
 const demoRows: ParsedRow[] = [
   { name: "Maple Press", status: "active", seats: 18, tags: "ops|north" },
   { name: "Quarry Lab", status: "paused", seats: 7, tags: "research|pilot" },
@@ -83,6 +97,16 @@ function autoMap(columns: string[], fields: PocketBaseField[]) {
     nextMap[column] = direct ?? "";
     return nextMap;
   }, {});
+}
+
+function getRelationTarget(field: PocketBaseField) {
+  const options = (field.options ?? {}) as { collectionId?: string; collectionName?: string };
+  const rawField = field as PocketBaseField & { collectionId?: string; collectionName?: string };
+
+  return {
+    relatedCollectionId: options.collectionId ?? rawField.collectionId ?? "",
+    relatedCollectionName: options.collectionName ?? rawField.collectionName ?? "",
+  };
 }
 
 function parseJsonRows(source: string) {
@@ -157,7 +181,9 @@ export function ImportStudio() {
   const [dryRun, setDryRun] = useState(true);
   const [connectionState, setConnectionState] = useState<"idle" | "loading" | "ready">("idle");
   const [importState, setImportState] = useState<"idle" | "running" | "done">("idle");
-  const [statusMessage, setStatusMessage] = useState("Connect to your PocketBase project, then map a CSV or JSON file into an existing collection.");
+  const [statusMessage, setStatusMessage] = useState(
+    "Connect to your PocketBase project, then map a CSV or JSON file into an existing collection.",
+  );
   const [log, setLog] = useState<ImportLog>({
     successCount: 0,
     failureCount: 0,
@@ -165,12 +191,42 @@ export function ImportStudio() {
     batchesProcessed: 0,
     totalBatches: 0,
   });
-  const [samplePreview, setSamplePreview] = useState<Array<{ rowNumber: number; record: Record<string, unknown> }>>([]);
+  const [samplePreview, setSamplePreview] = useState<
+    Array<{ rowNumber: number; record: Record<string, unknown> }>
+  >([]);
+  const [relationMappings, setRelationMappings] = useState<RelationMapping[]>([]);
+  const [exportState, setExportState] = useState<"idle" | "loading" | "done">("idle");
+
+  const [pickerModal, setPickerModal] = useState<{
+    isOpen: boolean;
+    field: RelationMapping | null;
+    records: RecordOption[];
+    selectedId: string | null;
+    search: string;
+    loading: boolean;
+  }>({
+    isOpen: false,
+    field: null,
+    records: [],
+    selectedId: null,
+    search: "",
+    loading: false,
+  });
 
   const selectedCollection = useMemo(
     () => collections.find((collection) => collection.id === selectedCollectionId),
     [collections, selectedCollectionId],
   );
+
+  const relationFields = useMemo(() => {
+    if (!selectedCollection) return [];
+    return selectedCollection.fields.filter((f) => f.type === "relation" && !f.system);
+  }, [selectedCollection]);
+
+  const regularFields = useMemo(() => {
+    if (!selectedCollection) return [];
+    return selectedCollection.fields.filter((f) => f.type !== "relation" && !f.system);
+  }, [selectedCollection]);
 
   const mappedRows = useMemo(() => {
     if (!dataset) {
@@ -211,6 +267,10 @@ export function ImportStudio() {
       .map((field) => `${field.name} is required in PocketBase.`);
   }, [mapping, selectedCollection]);
 
+  const missingRelationSelections = useMemo(() => {
+    return relationMappings.filter((r) => !r.selectedRecordId);
+  }, [relationMappings]);
+
   async function connectToPocketBase() {
     try {
       setConnectionState("loading");
@@ -239,7 +299,29 @@ export function ImportStudio() {
 
       setCollections(data.collections);
       setSessionToken(data.token);
-      setSelectedCollectionId((current) => current || data.collections[0]?.id || "");
+
+      // Initialize relation mappings for first collection if none selected
+      const collectionId = selectedCollectionId || data.collections[0]?.id || "";
+      setSelectedCollectionId(collectionId);
+
+      const nextCollection = data.collections.find((c) => c.id === collectionId);
+      if (nextCollection) {
+        const rels = nextCollection.fields
+          .filter((f) => f.type === "relation" && !f.system)
+          .map((f) => {
+            const target = getRelationTarget(f);
+            return {
+              fieldId: f.id ?? f.name,
+              fieldName: f.name,
+              relatedCollectionId: target.relatedCollectionId,
+              relatedCollectionName: target.relatedCollectionName,
+              selectedRecordId: null,
+              selectedRecordLabel: null,
+            };
+          });
+        setRelationMappings(rels);
+      }
+
       setConnectionState("ready");
       setStatusMessage(`Connected. ${data.collections.length} collections are ready for import.`);
     } catch (error) {
@@ -293,7 +375,9 @@ export function ImportStudio() {
       totalBatches: 0,
     });
     setSamplePreview([]);
-    setStatusMessage(`Loaded ${rows.length} rows from ${file.name}. Review the field mapping before you import.`);
+    setStatusMessage(
+      `Loaded ${rows.length} rows from ${file.name}. Review the field mapping before you import.`,
+    );
   }
 
   function handleCollectionChange(collectionId: string) {
@@ -302,6 +386,256 @@ export function ImportStudio() {
 
     if (dataset && nextCollection) {
       setMapping(autoMap(dataset.columns, nextCollection.fields));
+    }
+
+    if (nextCollection) {
+      const rels = nextCollection.fields
+        .filter((f) => f.type === "relation" && !f.system)
+        .map((f) => {
+          const target = getRelationTarget(f);
+          return {
+            fieldId: f.id ?? f.name,
+            fieldName: f.name,
+            relatedCollectionId: target.relatedCollectionId,
+            relatedCollectionName: target.relatedCollectionName,
+            selectedRecordId: null,
+            selectedRecordLabel: null,
+          };
+        });
+      setRelationMappings(rels);
+    } else {
+      setRelationMappings([]);
+    }
+  }
+
+  function openRelationPicker(field: RelationMapping) {
+    console.debug("[RelationPicker] open", {
+      fieldId: field.fieldId,
+      fieldName: field.fieldName,
+      relatedCollectionId: field.relatedCollectionId,
+      relatedCollectionName: field.relatedCollectionName,
+      selectedCollectionId,
+      selectedCollectionName: selectedCollection?.name,
+    });
+
+    setPickerModal({
+      isOpen: true,
+      field,
+      records: [],
+      selectedId: field.selectedRecordId,
+      search: "",
+      loading: true,
+    });
+
+    fetchRecordsForPicker(field.relatedCollectionId);
+  }
+
+  async function fetchRecordsForPicker(collectionId: string) {
+    if (!collectionId) {
+      console.warn("[RelationPicker] missing related collection id", {
+        collectionId,
+        activeField: pickerModal.field?.fieldName,
+      });
+      setPickerModal((prev) => ({ ...prev, records: [], loading: false }));
+      return;
+    }
+
+    try {
+      const relatedCollection = collections.find(
+        (c) => c.id === collectionId || c.name === collectionId,
+      );
+      const collectionName = relatedCollection?.name ?? collectionId;
+
+      console.debug("[RelationPicker] fetching records", {
+        requestedCollectionId: collectionId,
+        resolvedCollectionId: relatedCollection?.id,
+        resolvedCollectionName: collectionName,
+      });
+
+      const recordsResponse = await fetch("/api/pocketbase/records", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          baseUrl: connection.baseUrl,
+          token: sessionToken,
+          collection: collectionName,
+        }),
+      });
+
+      if (!recordsResponse.ok) {
+        console.error("[RelationPicker] records fetch failed", {
+          status: recordsResponse.status,
+          statusText: recordsResponse.statusText,
+          collectionName,
+        });
+        throw new Error("Failed to fetch records");
+      }
+
+      const recordsData = (await recordsResponse.json()) as {
+        items?: Record<string, unknown>[];
+        error?: string;
+      };
+
+      if (recordsData.error) {
+        console.error("[RelationPicker] records API error", {
+          collectionName,
+          error: recordsData.error,
+        });
+        throw new Error(recordsData.error);
+      }
+
+      const records = (recordsData.items ?? []) as Array<{ id: string; [key: string]: unknown }>;
+
+      console.debug("[RelationPicker] records loaded", {
+        collectionName,
+        itemCount: records.length,
+        sampleKeys: records[0] ? Object.keys(records[0]) : [],
+      });
+
+      // Get display fields from the collection
+      const col = collections.find((c) => c.id === collectionId || c.name === collectionId);
+      const textFields = col?.fields.filter((f) => f.type === "text" && f.name !== "id") ?? [];
+      const nameFields = textFields.filter(
+        (f) => f.name.toLowerCase().includes("name") || f.name.toLowerCase().startsWith("name"),
+      );
+
+      let displayFields: string[] = [];
+      if (nameFields.length >= 2) {
+        displayFields = [nameFields[0].name, nameFields[1].name];
+      } else if (nameFields.length === 1) {
+        const other = textFields.find((f) => f.name !== nameFields[0].name);
+        displayFields = other ? [nameFields[0].name, other.name] : [nameFields[0].name];
+      } else {
+        displayFields = textFields.slice(0, 2).map((f) => f.name);
+      }
+
+      const recordOptions: RecordOption[] = records.map((record) => {
+        const displayParts = displayFields
+          .map((field) => {
+            const val = record[field];
+            return val !== undefined && val !== null ? String(val) : null;
+          })
+          .filter(Boolean);
+        const displayText = displayParts.length > 0 ? displayParts.join(" - ") : record.id;
+        return { id: record.id, displayText };
+      });
+
+      console.debug("[RelationPicker] display resolution", {
+        collectionName,
+        displayFields,
+        optionCount: recordOptions.length,
+        firstOption: recordOptions[0] ?? null,
+      });
+
+      setPickerModal((prev) => ({ ...prev, records: recordOptions, loading: false }));
+    } catch (error) {
+      console.error("[RelationPicker] unable to prepare picker records", {
+        collectionId,
+        error,
+      });
+      setPickerModal((prev) => ({ ...prev, records: [], loading: false }));
+    }
+  }
+
+  function closeRelationPicker() {
+    setPickerModal({
+      isOpen: false,
+      field: null,
+      records: [],
+      selectedId: null,
+      search: "",
+      loading: false,
+    });
+  }
+
+  function confirmRelationSelection() {
+    if (!pickerModal.field || !pickerModal.selectedId) return;
+
+    const selectedRecord = pickerModal.records.find((r) => r.id === pickerModal.selectedId);
+
+    setRelationMappings((prev) =>
+      prev.map((r) =>
+        r.fieldId === pickerModal.field!.fieldId
+          ? {
+              ...r,
+              selectedRecordId: pickerModal.selectedId,
+              selectedRecordLabel: selectedRecord?.displayText ?? pickerModal.selectedId,
+            }
+          : r,
+      ),
+    );
+    closeRelationPicker();
+  }
+
+  const filteredPickerRecords = useMemo(() => {
+    if (!pickerModal.search) return pickerModal.records;
+    const q = pickerModal.search.toLowerCase();
+    return pickerModal.records.filter((r) => r.displayText.toLowerCase().includes(q));
+  }, [pickerModal.records, pickerModal.search]);
+
+  async function handleExport() {
+    if (!selectedCollection || !connectionState) {
+      return;
+    }
+
+    setExportState("loading");
+    setStatusMessage(`Exporting ${selectedCollection.name} records to CSV...`);
+
+    try {
+      const response = await fetch("/api/pocketbase/export", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          baseUrl: connection.baseUrl,
+          token: sessionToken,
+          collection: selectedCollection.id,
+        }),
+      });
+
+      const data = (await response.json()) as {
+        fields?: string[];
+        records?: Record<string, unknown>[];
+        truncated?: boolean;
+        error?: string;
+      };
+
+      if (!response.ok || data.error) {
+        throw new Error(data.error ?? "Export failed.");
+      }
+
+      const fields = data.fields ?? [];
+      const records = data.records ?? [];
+
+      const csv = Papa.unparse({
+        fields,
+        data: records.map((r) => {
+          const row: Record<string, unknown> = {};
+          for (const field of fields) {
+            const value = r[field];
+            row[field] = value !== undefined && value !== null ? value : "";
+          }
+          return row;
+        }),
+      });
+
+      const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `${selectedCollection.name}.csv`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+
+      setExportState("done");
+      setStatusMessage(
+        `Exported ${records.length} records from ${selectedCollection.name}.` +
+          (data.truncated ? " (limited to 1,000 records)" : ""),
+      );
+    } catch (error) {
+      setExportState("idle");
+      setStatusMessage(error instanceof Error ? error.message : "Export request failed.");
     }
   }
 
@@ -318,6 +652,14 @@ export function ImportStudio() {
       return;
     }
 
+    const incompleteRelations = relationMappings.filter((r) => !r.selectedRecordId);
+    if (incompleteRelations.length > 0) {
+      setStatusMessage(
+        `Select a record for each relation field: ${incompleteRelations.map((r) => r.fieldName).join(", ")}`,
+      );
+      return;
+    }
+
     const batchCount = Math.max(1, Number(batchSize) || 100);
     const batches = chunk(cleanRows, batchCount);
 
@@ -330,7 +672,9 @@ export function ImportStudio() {
       batchesProcessed: 0,
       totalBatches: batches.length,
     });
-    setStatusMessage(dryRun ? "Running dry preview against the mapped data..." : "Importing records into PocketBase...");
+    setStatusMessage(
+      dryRun ? "Running dry preview against the mapped data..." : "Importing records into PocketBase...",
+    );
 
     let successCount = 0;
     let failureCount = 0;
@@ -350,6 +694,7 @@ export function ImportStudio() {
             collection: selectedCollection.id,
             dryRun,
             rows,
+            relationMappings,
           }),
         });
 
@@ -414,7 +759,8 @@ export function ImportStudio() {
                   Upload, map, and import bulk data without leaving your browser.
                 </h1>
                 <p className="max-w-2xl text-base leading-7 text-muted sm:text-lg">
-                  Connect to an existing PocketBase instance, preview collection fields, auto-map CSV or JSON columns, then stream records in safe batches.
+                  Connect to an existing PocketBase instance, preview collection fields, auto-map
+                  CSV or JSON columns, then stream records in safe batches.
                 </p>
               </div>
               <div className="flex flex-wrap gap-3 text-sm text-muted">
@@ -438,15 +784,21 @@ export function ImportStudio() {
               </div>
               <div className="mt-5 grid grid-cols-3 gap-3 text-sm">
                 <div className="rounded-2xl bg-white/65 p-3">
-                  <div className="font-mono text-xs uppercase tracking-[0.18em] text-muted">Success</div>
+                  <div className="font-mono text-xs uppercase tracking-[0.18em] text-muted">
+                    Success
+                  </div>
                   <div className="mt-2 text-2xl font-semibold text-ok">{log.successCount}</div>
                 </div>
                 <div className="rounded-2xl bg-white/65 p-3">
-                  <div className="font-mono text-xs uppercase tracking-[0.18em] text-muted">Failed</div>
+                  <div className="font-mono text-xs uppercase tracking-[0.18em] text-muted">
+                    Failed
+                  </div>
                   <div className="mt-2 text-2xl font-semibold text-danger">{log.failureCount}</div>
                 </div>
                 <div className="rounded-2xl bg-white/65 p-3">
-                  <div className="font-mono text-xs uppercase tracking-[0.18em] text-muted">Batches</div>
+                  <div className="font-mono text-xs uppercase tracking-[0.18em] text-muted">
+                    Batches
+                  </div>
                   <div className="mt-2 text-2xl font-semibold text-accent-strong">
                     {log.batchesProcessed}/{log.totalBatches}
                   </div>
@@ -504,7 +856,10 @@ export function ImportStudio() {
                         type="password"
                         value={connection.password}
                         onChange={(event) =>
-                          setConnection((current) => ({ ...current, password: event.target.value }))
+                          setConnection((current) => ({
+                            ...current,
+                            password: event.target.value,
+                          }))
                         }
                         placeholder="••••••••"
                       />
@@ -538,7 +893,9 @@ export function ImportStudio() {
                 <div className="flex items-center justify-between gap-3">
                   <div>
                     <p className="font-medium">Target collection</p>
-                    <p className="text-sm text-muted">Choose the existing collection that should receive your imported rows.</p>
+                    <p className="text-sm text-muted">
+                      Choose the existing collection that should receive your imported rows.
+                    </p>
                   </div>
                   <span className="font-mono text-xs uppercase tracking-[0.18em] text-muted">
                     {collections.length} loaded
@@ -559,19 +916,66 @@ export function ImportStudio() {
                   </select>
                 </div>
                 {selectedCollection ? (
-                  <div className="mt-4 flex flex-wrap gap-2">
-                    {selectedCollection.fields
-                      .filter((field) => !field.system)
-                      .slice(0, 12)
-                      .map((field) => (
-                        <span
-                          key={field.name}
-                          className="rounded-full border border-line bg-background/70 px-3 py-1 text-xs"
-                        >
-                          {field.name} - {humanizeType(field)}
-                        </span>
-                      ))}
-                  </div>
+                  <>
+                    {regularFields.length > 0 && (
+                      <div className="mt-4 flex flex-wrap gap-2">
+                        {regularFields.slice(0, 12).map((field) => (
+                          <span
+                            key={field.name}
+                            className="rounded-full border border-line bg-background/70 px-3 py-1 text-xs"
+                          >
+                            {field.name} - {humanizeType(field)}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    {relationFields.length > 0 && (
+                      <div className="mt-4">
+                        <p className="text-xs font-medium uppercase tracking-wider text-muted">
+                          Relation Fields
+                        </p>
+                        <div className="mt-2 flex flex-wrap gap-2">
+                          {relationFields.map((field) => {
+                            const mapping = relationMappings.find(
+                              (r) => r.fieldId === (field.id ?? field.name),
+                            );
+                            const isSelected = mapping?.selectedRecordId;
+                            return (
+                              <span
+                                key={field.name}
+                                className={`rounded-full border px-3 py-1 text-xs ${
+                                  isSelected
+                                    ? "border-ok bg-emerald-50/70 text-ok"
+                                    : "border-line bg-background/70 text-muted"
+                                }`}
+                              >
+                                {field.name} - {humanizeType(field)}{" "}
+                                {isSelected ? "✓" : ""}
+                              </span>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+                    <div className="mt-4 flex items-center justify-between gap-3 border-t border-line pt-4">
+                      <div>
+                        <p className="text-xs font-medium uppercase tracking-wider text-muted">
+                          Export
+                        </p>
+                        <p className="mt-0.5 text-sm text-muted">
+                          Download all records as a CSV file (up to 1,000).
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void handleExport()}
+                        disabled={exportState === "loading"}
+                        className="inline-flex items-center rounded-full border border-accent bg-white px-4 py-2 text-sm font-medium text-accent-strong transition hover:bg-accent-soft/40 disabled:cursor-not-allowed disabled:opacity-60"
+                      >
+                        {exportState === "loading" ? "Exporting..." : "Export CSV"}
+                      </button>
+                    </div>
+                  </>
                 ) : null}
               </div>
             </div>
@@ -587,7 +991,8 @@ export function ImportStudio() {
                   Drop a CSV or JSON file here
                 </span>
                 <span className="mt-2 max-w-xs text-sm leading-6 text-muted">
-                  The file is parsed in the browser first so you can preview and remap before anything is sent to PocketBase.
+                  The file is parsed in the browser first so you can preview and remap before
+                  anything is sent to PocketBase.
                 </span>
                 <input
                   className="hidden"
@@ -637,7 +1042,10 @@ export function ImportStudio() {
                       </thead>
                       <tbody>
                         {previewRows.slice(0, 3).map((row, index) => (
-                          <tr key={`${index}-${Object.keys(row)[0] ?? "row"}`} className="border-t border-line">
+                          <tr
+                            key={`${index}-${Object.keys(row)[0] ?? "row"}`}
+                            className="border-t border-line"
+                          >
                             {previewColumns.map((column) => (
                               <td key={`${index}-${column}`} className="px-4 py-3 text-muted">
                                 {renderValue(row[column])}
@@ -667,6 +1075,63 @@ export function ImportStudio() {
               <p className="mt-2 text-sm leading-6 text-muted">
                 Matching names auto-connect. You can leave a source column unmapped to skip it.
               </p>
+
+              {relationFields.length > 0 && (
+                <div className="mt-5 rounded-[22px] border border-accent/30 bg-accent-soft/30 p-4">
+                  <p className="text-xs font-medium uppercase tracking-wider text-accent-strong">
+                    Relation Fields
+                  </p>
+                  <p className="mt-1 text-sm text-muted">
+                    Select a record for each relation field. This value will be applied to all
+                    imported rows.
+                  </p>
+                  <div className="mt-4 space-y-3">
+                    {relationFields.map((field) => {
+                      const mapping = relationMappings.find(
+                        (r) => r.fieldId === (field.id ?? field.name),
+                      );
+                      const selectedRecord = mapping?.selectedRecordId;
+                      return (
+                        <div
+                          key={field.name}
+                          className="flex items-center justify-between rounded-xl border border-line bg-white/60 px-4 py-3"
+                        >
+                          <div className="flex items-center gap-3">
+                            <span className="rounded-full bg-accent-soft/60 px-2 py-0.5 text-xs font-medium text-accent-strong">
+                              {humanizeType(field)}
+                            </span>
+                            <span className="font-medium">{field.name}</span>
+                            {selectedRecord && (
+                              <span className="rounded-full bg-ok/20 px-2 py-0.5 text-xs text-ok">
+                                Selected: {mapping?.selectedRecordLabel ?? selectedRecord}
+                              </span>
+                            )}
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const relMapping = relationMappings.find(
+                                (r) => r.fieldId === (field.id ?? field.name),
+                              );
+                              if (relMapping) openRelationPicker(relMapping);
+                            }}
+                            className="rounded-full border border-accent bg-white px-4 py-1.5 text-xs font-medium text-accent-strong transition hover:bg-accent-soft/40"
+                          >
+                            {selectedRecord ? "Change" : "Select"}
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                  {missingRelationSelections.length > 0 && (
+                    <div className="mt-3 rounded-xl border border-danger/30 bg-rose-50/70 px-4 py-3 text-sm text-danger">
+                      Select a record for:{" "}
+                      {missingRelationSelections.map((r) => r.fieldName).join(", ")}
+                    </div>
+                  )}
+                </div>
+              )}
+
               <div className="mt-5 grid gap-3">
                 {(dataset?.columns ?? ["name", "status", "seats", "tags"]).map((column) => (
                   <div
@@ -688,13 +1153,11 @@ export function ImportStudio() {
                         }
                       >
                         <option value="">Skip this column</option>
-                        {selectedCollection?.fields
-                          .filter((field) => !field.system)
-                          .map((field) => (
-                            <option key={field.name} value={field.name}>
-                              {field.name} - {humanizeType(field)}
-                            </option>
-                          ))}
+                        {regularFields.map((field) => (
+                          <option key={field.name} value={field.name}>
+                            {field.name} - {humanizeType(field)}
+                          </option>
+                        ))}
                       </select>
                     </div>
                   </div>
@@ -729,7 +1192,9 @@ export function ImportStudio() {
                     <input
                       className="w-full bg-transparent outline-none"
                       value={batchSize}
-                      onChange={(event) => setBatchSize(event.target.value.replace(/[^\d]/g, ""))}
+                      onChange={(event) =>
+                        setBatchSize(event.target.value.replace(/[^\d]/g, ""))
+                      }
                     />
                   </div>
                 </label>
@@ -781,7 +1246,10 @@ export function ImportStudio() {
                   </p>
                   <div className="mt-4 space-y-3 font-mono text-xs">
                     {mappedRows.slice(0, 3).map((row) => (
-                      <pre key={row.rowNumber} className="overflow-x-auto rounded-2xl bg-accent-strong px-4 py-3 text-white">
+                      <pre
+                        key={row.rowNumber}
+                        className="overflow-x-auto rounded-2xl bg-accent-strong px-4 py-3 text-white"
+                      >
                         {JSON.stringify(row.values, null, 2)}
                       </pre>
                     ))}
@@ -796,7 +1264,8 @@ export function ImportStudio() {
                 <div className="rounded-[24px] border border-line bg-white/55 p-4">
                   <p className="font-medium">Import feedback</p>
                   <p className="mt-1 text-sm text-muted">
-                    Dry runs return normalized examples. Real imports keep a row-level failure list for quick retries.
+                    Dry runs return normalized examples. Real imports keep a row-level failure list
+                    for quick retries.
                   </p>
                   <div className="mt-4 space-y-3">
                     {samplePreview.length ? (
@@ -834,6 +1303,99 @@ export function ImportStudio() {
           </div>
         </section>
       </div>
+
+      {/* Relation Record Picker Modal */}
+      {pickerModal.isOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+          <div className="panel w-full max-w-lg max-h-[80vh] overflow-hidden rounded-[28px] p-6">
+            <div className="flex items-center justify-between">
+              <h3 className="text-xl font-semibold">
+                Select {pickerModal.field?.fieldName}
+              </h3>
+              <button
+                type="button"
+                onClick={closeRelationPicker}
+                className="rounded-full p-2 hover:bg-accent-soft/40"
+              >
+                ✕
+              </button>
+            </div>
+            <p className="mt-2 text-sm text-muted">
+              Select one record to link to all imported rows.
+            </p>
+            <p className="mt-1 font-mono text-xs text-muted">
+              Debug: relId={pickerModal.field?.relatedCollectionId || "(empty)"} relName=
+              {pickerModal.field?.relatedCollectionName || "(empty)"} records=
+              {pickerModal.records.length}
+            </p>
+            <div className="mt-4">
+              <div className="field-shell rounded-2xl px-4 py-3">
+                <input
+                  className="w-full bg-transparent outline-none"
+                  placeholder="Search records..."
+                  value={pickerModal.search}
+                  onChange={(event) =>
+                    setPickerModal((prev) => ({ ...prev, search: event.target.value }))
+                  }
+                />
+              </div>
+            </div>
+            <div className="mt-4 max-h-80 overflow-y-auto rounded-xl border border-line">
+              {pickerModal.loading ? (
+                <div className="flex items-center justify-center py-8 text-muted">
+                  Loading records...
+                </div>
+              ) : filteredPickerRecords.length === 0 ? (
+                <div className="flex items-center justify-center py-8 text-muted">
+                  {pickerModal.search ? "No matching records found." : "No records available."}
+                </div>
+              ) : (
+                filteredPickerRecords.map((record) => (
+                  <label
+                    key={record.id}
+                    className={`flex cursor-pointer items-center gap-3 border-b border-line px-4 py-3 last:border-0 ${
+                      pickerModal.selectedId === record.id
+                        ? "bg-accent-soft/40"
+                        : "hover:bg-accent-soft/20"
+                    }`}
+                  >
+                    <input
+                      type="radio"
+                      name="recordSelection"
+                      checked={pickerModal.selectedId === record.id}
+                      onChange={() =>
+                        setPickerModal((prev) => ({ ...prev, selectedId: record.id }))
+                      }
+                      className="accent-accent"
+                    />
+                    <span className="font-medium">{record.displayText}</span>
+                    <span className="ml-auto font-mono text-xs text-muted">
+                      {record.id.slice(0, 8)}...
+                    </span>
+                  </label>
+                ))
+              )}
+            </div>
+            <div className="mt-4 flex justify-end gap-3">
+              <button
+                type="button"
+                onClick={closeRelationPicker}
+                className="rounded-full border border-line px-5 py-2.5 text-sm font-medium transition hover:bg-white/60"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={confirmRelationSelection}
+                disabled={!pickerModal.selectedId}
+                className="rounded-full bg-accent px-5 py-2.5 text-sm font-semibold text-white transition hover:bg-accent-strong disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                Confirm Selection
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </main>
   );
 }
